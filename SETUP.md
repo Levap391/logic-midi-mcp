@@ -49,6 +49,7 @@ Tested on Logic Pro 13 (Creator Studio):
 | Pitch Correction key on any track, verified from Logic's display | `tune {"key": "F#m"}` |
 | Open any insert plug-in and read/turn any parameter | `plugin_open`, `plugin_param` |
 | Track names, LEDs (rec/solo/mute/select), faders, position display | `status` |
+| Playhead to any bar, verified from the display | `locate {"bar": 26}` |
 | Transport, save, undo, cycle, click, banks | `button` |
 | Track select / mute / solo / record-arm | `strip` |
 | Volume | `fader` |
