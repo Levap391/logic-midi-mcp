@@ -362,9 +362,10 @@ func setIndexed(_ midi: Midi, param: String, index: Int, span: Int) throws -> St
     guard let strip = findParam(midi, name: param, maxPages: 4) else {
         throw ToolError(message: "'\(param)' not on the plug-in pages; LCD: \(lcdRows(midi))")
     }
-    turnVPot(midi, strip: strip, by: -(span + 2))
-    if index > 0 { turnVPot(midi, strip: strip, by: index) }
-    usleep(200_000)
+    // Logic drops part of a big relative jump, so go one detent at a time.
+    for _ in 0..<(span + 2) { midi.send([0xB0, 0x10 + UInt8(strip - 1), 0x41]); usleep(40_000) }
+    for _ in 0..<index { midi.send([0xB0, 0x10 + UInt8(strip - 1), 0x01]); usleep(40_000) }
+    usleep(300_000)
     return lcdCell(midi, row: 1, strip: strip)
 }
 
@@ -375,10 +376,16 @@ func tuneViaPlugin(_ midi: Midi, root: Int, minor: Bool, track: String, slot: In
     let inserts = lcdRows(midi)
     midi.press(0x20 + UInt8(slot - 1))
     usleep(500_000)
-    let rootShown = try setIndexed(midi, param: "Root Note", index: root + 1, span: pcRoots.count)
-    let scaleShown = try setIndexed(midi, param: "Scale/Chord Type", index: minor ? pcScaleNaturalMinor : pcScaleMajor, span: 48)
+    var rootShown = try setIndexed(midi, param: "Root Note", index: root + 1, span: pcRoots.count)
+    if norm(rootShown) != norm(pcRoots[root + 1]), let s = findParam(midi, name: "Root Note", maxPages: 4) {
+        rootShown = (try turnUntil(midi, strip: s, target: pcRoots[root + 1]))["value"] as? String ?? rootShown
+    }
+    _ = try setIndexed(midi, param: "Scale/Chord Type", index: minor ? pcScaleNaturalMinor : pcScaleMajor, span: 48)
+    // re-read through the parameter page: right after a turn Logic shows the long name/value across two cells
+    usleep(800_000)
+    let scaleShown = findParam(midi, name: "Scale/Chord Type", maxPages: 4).map { lcdCell(midi, row: 1, strip: $0) } ?? ""
     let rootOK = norm(rootShown) == norm(pcRoots[root + 1])
-    let scaleOK = norm(scaleShown).hasPrefix(minor ? "natural" : "major")
+    let scaleOK = norm(scaleShown).hasPrefix(minor ? "na" : "maj")
     if !rootOK || !scaleOK {
         throw ToolError(message: "Logic shows root '\(rootShown)' / scale '\(scaleShown)', expected '\(pcRoots[root + 1])' / \(minor ? "Natural minor" : "Major"); inserts: \(inserts)")
     }
