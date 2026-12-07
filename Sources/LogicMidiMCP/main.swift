@@ -392,9 +392,40 @@ func tuneViaPlugin(_ midi: Midi, root: Int, minor: Bool, track: String, slot: In
     return ["track": track, "slot": slot, "root": rootShown, "scale": scaleShown, "verified": true]
 }
 
+/// Current bar from Logic's position display (works when the display is in Bars/Beats mode).
+func currentBar(_ midi: Midi) -> Int? {
+    midi.state.lock.lock(); defer { midi.state.lock.unlock() }
+    let tc = String(midi.state.timecode.reversed().map { Character(UnicodeScalar($0)) })
+    return tc.split(separator: " ").first.flatMap { Int($0) }
+}
+
+/// Jog wheel one detent at a time (Logic moves the playhead one bar per detent and drops
+/// fast bursts), waiting for the position display to confirm each step.
+func locateBar(_ midi: Midi, bar target: Int) throws -> [String: Any] {
+    guard target >= 1 else { throw ToolError(message: "bar must be >= 1") }
+    var steps = 0
+    for _ in 0..<2000 {
+        guard let now = currentBar(midi) else {
+            throw ToolError(message: "position display not readable (Bars/Beats mode needed); got '\(midi.state.snapshot()["position_display"] ?? "")'")
+        }
+        if now == target { return ["bar": now, "steps": steps, "verified": true] }
+        midi.send([0xB0, 0x3C, now < target ? 0x01 : 0x41])
+        steps += 1
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline, currentBar(midi) == now { usleep(20_000) }
+        usleep(120_000)
+    }
+    throw ToolError(message: "gave up after \(steps) steps at bar \(currentBar(midi) ?? -1)")
+}
+
 // MARK: - Tools
 
 let tools: [[String: Any]] = [
+    [
+        "name": "locate",
+        "description": "Move the playhead to the start of `bar` (Mackie Control jog wheel, one bar per detent, each step confirmed from Logic's position display). Needs the display in Bars/Beats.",
+        "inputSchema": ["type": "object", "properties": ["bar": ["type": "integer", "minimum": 1]], "required": ["bar"]],
+    ],
     [
         "name": "plugin_open",
         "description": "Mackie Control plug-in mode: opens insert `slot` (1-8) of the SELECTED track for editing (select the track first with strip select). No Controller Assignments needed; works for any plug-in. Returns the LCD.",
@@ -537,6 +568,9 @@ func callTool(_ name: String, _ args: [String: Any], midi: Midi) throws -> Any {
         return "CC\(c)=\(v) ch\(ch)"
     case "status":
         return midi.state.snapshot()
+    case "locate":
+        guard let b = int(args, "bar") else { throw ToolError(message: "bar required") }
+        return try locateBar(midi, bar: b)
     case "vpot":
         guard let s = int(args, "strip"), (1...8).contains(s) else { throw ToolError(message: "strip 1-8") }
         if let t = int(args, "turn"), t != 0 { turnVPot(midi, strip: s, by: t) }
