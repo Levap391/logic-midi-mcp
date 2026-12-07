@@ -20,6 +20,7 @@ Zero dependencies: Swift + CoreMIDI from macOS.
 | `plugin_open` | opens insert slot 1-8 of the selected track in Mackie Control plug-in mode |
 | `plugin_param` | finds a plug-in parameter by name and turns it / turns it to a target value |
 | `status` | everything Logic reports back: LCD, position, LEDs, faders |
+| `locate` | playhead to the start of a bar, each step confirmed from Logic's position display |
 | `button` | Mackie Control buttons: play, stop, record, save, undo, cycle, click, banks, … |
 | `strip` | select / mute / solo / arm on strip 1-8 |
 | `fader` | fader 1-8, 9 = master, value 0-1 |
