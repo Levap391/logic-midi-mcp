@@ -1,4 +1,4 @@
-SETUP.md# Setup guide
+# Setup guide
 
 Short version: **build, add to your MCP client, open Logic. That's it.**
 Logic finds the server by itself as a Mackie Control surface — no Control Surfaces setup,
