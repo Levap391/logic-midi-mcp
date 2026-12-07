@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.p12
+.mcp.json
+.claude/
