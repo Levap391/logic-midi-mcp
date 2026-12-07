@@ -22,8 +22,8 @@ func log(_ s: String) {
 // MARK: - Config
 
 struct Config {
-    static let outPortName = ProcessInfo.processInfo.environment["LOGIC_MIDI_OUT_NAME"] ?? "Claude Logic MIDI"
-    static let inPortName = ProcessInfo.processInfo.environment["LOGIC_MIDI_IN_NAME"] ?? "Claude Logic Feedback"
+    static let outPortName = ProcessInfo.processInfo.environment["LOGIC_MIDI_OUT_NAME"] ?? "Claude Logic"
+    static let inPortName = ProcessInfo.processInfo.environment["LOGIC_MIDI_IN_NAME"] ?? "Claude Logic"
     /// name -> note number (sent on channel 15) for Logic Controller Assignments of class "Key Command"
     static var commandsFile: URL {
         if let p = ProcessInfo.processInfo.environment["LOGIC_MIDI_COMMANDS"] { return URL(fileURLWithPath: p) }
@@ -146,11 +146,23 @@ final class Midi {
         }
     }
 
+    static let debug = ProcessInfo.processInfo.environment["LOGIC_MIDI_DEBUG"] == "1"
+
+    /// Unsolicited "host connection query", the way a hardware MCU announces itself on power-up,
+    /// so Logic's automatic control-surface detection can pick this server up without any setup.
+    func announce() {
+        send(MCU.header + [0x01] + MCU.serial + [0x00, 0x00, 0x00, 0x00, 0xF7])
+    }
+
     private func feed(_ b: UInt8) {
         if b == 0xF0 { inSysex = true; sysexBuf = [b]; return }
         if inSysex {
             sysexBuf.append(b)
-            if b == 0xF7 { inSysex = false; handleSysex(sysexBuf) }
+            if b == 0xF7 {
+                inSysex = false
+                if Midi.debug { log("in sysex " + sysexBuf.map { String(format: "%02X", $0) }.joined(separator: " ")) }
+                handleSysex(sysexBuf)
+            }
             return
         }
         if b >= 0xF8 { return } // realtime
@@ -165,6 +177,7 @@ final class Midi {
     private func touched() { state.lastFeedback = Date() }
 
     private func handleShort(_ m: [UInt8]) {
+        if Midi.debug { log("in " + m.map { String(format: "%02X", $0) }.joined(separator: " ")) }
         state.lock.lock(); defer { state.lock.unlock() }
         touched()
         let kind = m[0] & 0xF0, ch = Int(m[0] & 0x0F)
@@ -245,9 +258,155 @@ func double(_ args: [String: Any], _ key: String) -> Double? {
     return nil
 }
 
+// MARK: - Mackie Control plug-in editing helpers
+
+func lcdRows(_ midi: Midi) -> [String] {
+    midi.state.lock.lock(); defer { midi.state.lock.unlock() }
+    return [String(decoding: midi.state.lcd[0..<56], as: UTF8.self), String(decoding: midi.state.lcd[56..<112], as: UTF8.self)]
+}
+
+func lcdCell(_ midi: Midi, row: Int, strip: Int) -> String {
+    midi.state.lock.lock(); defer { midi.state.lock.unlock() }
+    let start = row * 56 + (strip - 1) * 7
+    return String(decoding: midi.state.lcd[start..<(start + 7)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+}
+
+func norm(_ s: String) -> String {
+    s.lowercased().filter { !$0.isWhitespace && $0 != "|" && $0 != "." }
+}
+
+/// Logic abbreviates parameter names on the 6-char LCD ("Root Note" -> "RooNot", "Scale/Chord Type" -> "Sc/Chr"),
+/// so a label matches when its letters appear in order in the full name and the first letters agree.
+func labelMatches(_ label: String, _ name: String) -> Bool {
+    let l = Array(label.lowercased().filter { $0.isLetter || $0.isNumber })
+    let n = Array(name.lowercased().filter { $0.isLetter || $0.isNumber })
+    guard l.count >= 2, let f = l.first, f == n.first else { return false }
+    var i = 0
+    for c in n where i < l.count && c == l[i] { i += 1 }
+    return i == l.count
+}
+
+/// relative V-Pot turn: positive = clockwise
+func turnVPot(_ midi: Midi, strip: Int, by steps: Int) {
+    var left = abs(steps)
+    while left > 0 {
+        let n = min(left, 15)
+        let v: UInt8 = steps > 0 ? UInt8(n) : (0x40 | UInt8(n))
+        midi.send([0xB0, 0x10 + UInt8(strip - 1), v])
+        left -= n
+        usleep(60_000)
+    }
+    usleep(150_000)
+}
+
+/// Pages through the open plug-in's parameters (channel left/right) looking for `name` in LCD row 1.
+func findParam(_ midi: Midi, name: String, maxPages: Int) -> Int? {
+    func scan() -> Int? {
+        for s in 1...8 where labelMatches(lcdCell(midi, row: 0, strip: s), name) { return s }
+        return nil
+    }
+    for _ in 0..<maxPages { midi.press(MCU.buttons["channel_left"]!); usleep(120_000) } // back to page 1
+    usleep(200_000)
+    if let s = scan() { return s }
+    for _ in 0..<maxPages {
+        midi.press(MCU.buttons["channel_right"]!)
+        usleep(300_000)
+        if let s = scan() { return s }
+    }
+    return nil
+}
+
+/// Turns one step at a time until LCD row 2 of the strip shows `target`; tries clockwise, then back.
+func turnUntil(_ midi: Midi, strip: Int, target: String) throws -> [String: Any] {
+    let want = norm(target)
+    func hit() -> Bool { norm(lcdCell(midi, row: 1, strip: strip)) == want }
+    if hit() { return ["strip": strip, "value": lcdCell(midi, row: 1, strip: strip), "steps": 0] }
+    var seen = [String]()
+    for i in 1...64 {
+        turnVPot(midi, strip: strip, by: 1)
+        seen.append(lcdCell(midi, row: 1, strip: strip))
+        if hit() { return ["strip": strip, "value": lcdCell(midi, row: 1, strip: strip), "steps": i] }
+    }
+    for i in 1...128 {
+        turnVPot(midi, strip: strip, by: -1)
+        if hit() { return ["strip": strip, "value": lcdCell(midi, row: 1, strip: strip), "steps": 64 - i] }
+    }
+    throw ToolError(message: "value '\(target)' not reached; values seen: \(Array(Set(seen)).sorted())")
+}
+
+/// Pitch Correction value lists as Logic shows them on the MCU LCD. Neither parameter wraps around,
+/// so we turn hard to the minimum first and then exactly `index` steps up.
+let pcRoots = ["None", "C", "C|D", "D", "D|E", "E", "F", "F|G", "G", "G|A", "A", "A|B", "B"]
+let pcScaleMajor = 2, pcScaleNaturalMinor = 6 // User, Chromatic, Major, MajPent, MinPent, Maj+b7, NatMinor, …
+
+func selectTrack(_ midi: Midi, named track: String) throws {
+    midi.press(MCU.buttons["assign_pan"]!) // mixer view: LCD row 1 = track names
+    usleep(400_000)
+    for bank in 0..<8 {
+        for s in 1...8 {
+            let cell = lcdCell(midi, row: 0, strip: s)
+            if norm(cell) == norm(track) || labelMatches(cell, track) {
+                midi.press(MCU.stripButtonBase["select"]! + UInt8(s - 1))
+                usleep(300_000)
+                for _ in 0..<bank { midi.press(MCU.buttons["bank_left"]!); usleep(200_000) }
+                return
+            }
+        }
+        midi.press(MCU.buttons["bank_right"]!)
+        usleep(400_000)
+    }
+    throw ToolError(message: "track '\(track)' not found on the Mackie Control banks")
+}
+
+func setIndexed(_ midi: Midi, param: String, index: Int, span: Int) throws -> String {
+    guard let strip = findParam(midi, name: param, maxPages: 4) else {
+        throw ToolError(message: "'\(param)' not on the plug-in pages; LCD: \(lcdRows(midi))")
+    }
+    turnVPot(midi, strip: strip, by: -(span + 2))
+    if index > 0 { turnVPot(midi, strip: strip, by: index) }
+    usleep(200_000)
+    return lcdCell(midi, row: 1, strip: strip)
+}
+
+func tuneViaPlugin(_ midi: Midi, root: Int, minor: Bool, track: String, slot: Int) throws -> [String: Any] {
+    try selectTrack(midi, named: track)
+    midi.press(MCU.buttons["assign_plugin"]!)
+    usleep(400_000)
+    let inserts = lcdRows(midi)
+    midi.press(0x20 + UInt8(slot - 1))
+    usleep(500_000)
+    let rootShown = try setIndexed(midi, param: "Root Note", index: root + 1, span: pcRoots.count)
+    let scaleShown = try setIndexed(midi, param: "Scale/Chord Type", index: minor ? pcScaleNaturalMinor : pcScaleMajor, span: 48)
+    let rootOK = norm(rootShown) == norm(pcRoots[root + 1])
+    let scaleOK = norm(scaleShown).hasPrefix(minor ? "natural" : "major")
+    if !rootOK || !scaleOK {
+        throw ToolError(message: "Logic shows root '\(rootShown)' / scale '\(scaleShown)', expected '\(pcRoots[root + 1])' / \(minor ? "Natural minor" : "Major"); inserts: \(inserts)")
+    }
+    return ["track": track, "slot": slot, "root": rootShown, "scale": scaleShown, "verified": true]
+}
+
 // MARK: - Tools
 
 let tools: [[String: Any]] = [
+    [
+        "name": "plugin_open",
+        "description": "Mackie Control plug-in mode: opens insert `slot` (1-8) of the SELECTED track for editing (select the track first with strip select). No Controller Assignments needed; works for any plug-in. Returns the LCD.",
+        "inputSchema": ["type": "object", "properties": ["slot": ["type": "integer", "minimum": 1, "maximum": 8]], "required": ["slot"]],
+    ],
+    [
+        "name": "plugin_param",
+        "description": "In an open plug-in (plugin_open), find parameter `name` on the LCD pages and either turn it by `turn` steps or turn it until the LCD shows `target` (e.g. name \"Root Note\", target \"D#\"; name \"Response\", target \"0 ms\"). Returns the reached value.",
+        "inputSchema": ["type": "object", "properties": [
+            "name": ["type": "string"], "target": ["type": "string"], "turn": ["type": "integer"], "max_pages": ["type": "integer"],
+        ], "required": ["name"]],
+    ],
+    [
+        "name": "vpot",
+        "description": "Low-level Mackie Control V-Pot on strip 1-8: `turn` (+/- steps) and/or `press`. Returns the LCD.",
+        "inputSchema": ["type": "object", "properties": [
+            "strip": ["type": "integer", "minimum": 1, "maximum": 8], "turn": ["type": "integer"], "press": ["type": "boolean"],
+        ], "required": ["strip"]],
+    ],
     [
         "name": "transport",
         "description": "Logic transport over MMC (no window, no focus). action: play | stop | record | pause | rewind | ffwd | locate. locate needs `seconds` (project time from bar 1; Logic's project start must be at SMPTE `start_hours`:00:00:00, default 1) and uses `fps` (24|25|30, default 25). Requires Logic: Project Settings > Synchronization > MIDI > Listen to MMC Input.",
@@ -258,8 +417,11 @@ let tools: [[String: Any]] = [
     ],
     [
         "name": "tune",
-        "description": "Set the Vox Pitch Correction key through learned Controller Assignments (CC20 root, CC21 scale, MIDI channel 16). key like \"F#m\", \"Eb\", \"D# minor\", \"C major\".",
-        "inputSchema": ["type": "object", "properties": ["key": ["type": "string"]], "required": ["key"]],
+        "description": "Set the key of Logic's Pitch Correction. key like \"F#m\", \"Eb\", \"D# minor\", \"C major\" (minor = natural minor). Default `via: \"plugin\"` needs no setup: over Mackie Control it selects `track` (default \"Vox\", matched against the LCD track names), opens insert `slot` (default 1) and sets Root Note / Scale, reading the values back from Logic's LCD. `via: \"cc\"` instead sends CC20 (root) / CC21 (scale) on channel 16 for users who learned those Controller Assignments.",
+        "inputSchema": ["type": "object", "properties": [
+            "key": ["type": "string"], "track": ["type": "string"], "slot": ["type": "integer", "minimum": 1, "maximum": 8],
+            "via": ["type": "string", "enum": ["plugin", "cc"]],
+        ], "required": ["key"]],
     ],
     [
         "name": "strip",
@@ -326,6 +488,10 @@ func callTool(_ name: String, _ args: [String: Any], midi: Midi) throws -> Any {
         return "sent MMC \(action)"
     case "tune":
         guard let key = args["key"] as? String, let k = parseKey(key) else { throw ToolError(message: "can't parse key") }
+        if (args["via"] as? String ?? "plugin") == "plugin" {
+            return try tuneViaPlugin(midi, root: k.root, minor: k.minor,
+                                     track: args["track"] as? String ?? "Vox", slot: int(args, "slot") ?? 1)
+        }
         let rootValue = UInt8(((Double(k.root + 1) * 127.0) / 12.0).rounded())
         let scaleValue: UInt8 = k.minor ? 18 : 6
         midi.send([0xB0 | Config.tuneChannel, Config.tuneRootCC, rootValue])
@@ -364,6 +530,29 @@ func callTool(_ name: String, _ args: [String: Any], midi: Midi) throws -> Any {
         return "CC\(c)=\(v) ch\(ch)"
     case "status":
         return midi.state.snapshot()
+    case "vpot":
+        guard let s = int(args, "strip"), (1...8).contains(s) else { throw ToolError(message: "strip 1-8") }
+        if let t = int(args, "turn"), t != 0 { turnVPot(midi, strip: s, by: t) }
+        if args["press"] as? Bool == true { midi.press(0x20 + UInt8(s - 1)); usleep(250_000) }
+        return lcdRows(midi)
+    case "plugin_open":
+        guard let slot = int(args, "slot"), (1...8).contains(slot) else { throw ToolError(message: "slot 1-8") }
+        midi.press(MCU.buttons["assign_plugin"]!)
+        usleep(300_000)
+        let list = lcdRows(midi)
+        midi.press(0x20 + UInt8(slot - 1))
+        usleep(400_000)
+        return ["insert_list": list, "now": lcdRows(midi)]
+    case "plugin_param":
+        guard let name = args["name"] as? String, !name.isEmpty else { throw ToolError(message: "name required") }
+        guard let strip = findParam(midi, name: name, maxPages: int(args, "max_pages") ?? 8) else {
+            throw ToolError(message: "parameter '\(name)' not found on the plug-in pages; LCD: \(lcdRows(midi))")
+        }
+        if let t = int(args, "turn"), t != 0 { turnVPot(midi, strip: strip, by: t) }
+        if let target = args["target"] as? String, !target.isEmpty {
+            return try turnUntil(midi, strip: strip, target: target)
+        }
+        return ["strip": strip, "name": lcdCell(midi, row: 0, strip: strip), "value": lcdCell(midi, row: 1, strip: strip)]
     default:
         throw ToolError(message: "unknown tool \(name)")
     }
@@ -388,6 +577,7 @@ func text(_ value: Any) -> String {
 let midi: Midi
 do { midi = try Midi() } catch { log("MIDI init failed: \(error)"); exit(1) }
 log("ports up: out='\(Config.outPortName)' in='\(Config.inPortName)'")
+midi.announce()
 
 while let line = readLine(strippingNewline: true) {
     guard !line.isEmpty, let data = line.data(using: .utf8),
